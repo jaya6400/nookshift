@@ -1,233 +1,139 @@
 # NookShift Architecture
 
-**Status:** Proposed architecture and implementation plan\
-**Project:** NookShift\
-**Purpose:** Add a post-trained room-design planner while preserving the
-existing image-generation and segmentation workflow.
+**Document status:** Current architecture verified from repository source; planner, training, and deployment additions are proposed unless explicitly marked otherwise.
 
-> **Important:** This document distinguishes the intended design from
-> verified implementation. The repository has not been inspected as part
-> of creating this document. Treat descriptions of the current
-> application as provisional until checked against the codebase.
+Labels used throughout:
 
-------------------------------------------------------------------------
+- **EXISTING** means implemented in the repository at the time of this review.
+- **PROPOSED** means a design direction that has not been implemented or verified in production.
+- **FUTURE** means a possible capability outside the initial planner integration.
 
-## 1. Goals
+## 1. Project Overview
 
-NookShift helps users plan room changes and visualize them. The proposed
-work adds a dedicated planner model that converts a user's room context
-and design instruction into a structured, validated edit plan.
+NookShift lets users describe room changes, receive a structured edit plan, and view an AI-generated proposal based on room photographs. This document distinguishes the existing application from a proposed post-trained planner using Qwen3-4B-Instruct-2507.
 
-The planner should:
+**EXISTING:** The application is built with Next.js 14 App Router and TypeScript. Application routes and UI are under `src/app/`; shared model and application functionality is under `src/lib/`. The system uses Muse Spark for planning and per-view object labeling, SAM 3.1 for image-space visual grounding, and Muse Image for image edits.
 
--   Interpret room inventory and a natural-language design instruction.
--   Produce a predictable JSON edit plan that downstream application
-    code can validate and use.
--   Respect the available room items, dimensions, constraints, and
-    supported edit operations.
--   Improve measurable planning quality over the base model and a
-    prompt-only baseline.
--   Integrate without replacing the existing segmentation or
-    image-generation components.
+**PROPOSED:** Add an optional server-side planner provider that can use a Qwen3-4B-Instruct-2507 model post-trained with LoRA supervised fine-tuning. The planner will replace only the fresh planning call; it will not replace the existing segmentation or image-editing components.
 
-### Non-goals
+The repository does not contain a structured room inventory, persistent room-object identities, physical room dimensions, or room-coordinate editing model. The initial planner contract therefore remains the existing text-oriented `Plan` contract.
 
--   Replacing SAM with the planner.
--   Replacing Muse Image with the planner.
--   Training or fine-tuning the image-generation model.
--   Making the planner responsible for rendering or image manipulation.
--   Treating syntactically valid JSON as proof that a plan is useful or
-    feasible.
+## 2. Current System Architecture
 
-------------------------------------------------------------------------
+**EXISTING**
 
-## 2. High-level architecture
+- `src/app/page.tsx` implements the landing page; `src/app/studio/page.tsx` implements the workspace.
+- `src/app/api/plan/route.ts` implements `POST /api/plan` for planning and image proposal workflows. It supports a batch request with one to three images and a legacy single-image request.
+- `src/app/api/help/route.ts` implements `POST /api/help`, which validates a help request and sends it through Resend when configured. It is not part of the AI editing workflow.
+- `src/lib/meta.ts` contains the Meta model API client, model calls, current plan and SAM types, plan parsing, SAM result handling, and image-edit prompt construction.
+- The Studio compresses uploaded images in the browser and sends the image data, pixel dimensions, and instruction to `/api/plan`.
 
-The intended request flow is:
+### Request flows
 
-``` text
-User
-  |
-  v
-NookShift web application
-  |
-  v
-Planner provider interface
-  |
-  +--> Existing planner/provider (fallback or comparison)
-  |
-  +--> Fine-tuned Qwen planner hosted on Modal
-          |
-          v
-      Structured edit-plan JSON
-  |
-  v
-Server-side plan validation
-  |
-  v
-Accepted plan
-  |
-  +--> Existing SAM workflow (unchanged)
-  |
-  +--> Existing Muse Image workflow (unchanged)
-  |
-  v
-Room visualization / before-and-after experience
+**EXISTING batch flow:** A fresh batch request calls Muse Spark once with the instruction and the first uploaded image (`images[0]`). That one plan is shared across the requested views. Each view is then independently processed for object labels/SAM grounding, operation filtering, and Muse Image proposal generation.
+
+**EXISTING retry flow:** A retry supplies `existingPlan`; the route reuses it and processes the selected view without requesting a fresh plan.
+
+**EXISTING refinement flow:** A refinement supplies `existingPlan` and modified operations. The route builds the plan from those submitted operations rather than calling the planner. The request uses the selected view's original image for regeneration.
+
+**EXISTING legacy single-image flow:** A regular single-image request calls Spark for a plan, calls SAM for the first operation target (or a default target), and attempts a Muse Image edit. A submitted edit plan bypasses fresh planning. This route has distinct retry and fallback behavior from the batch path; preserve both paths during initial integration.
+
+```mermaid
+flowchart TD
+  U[Studio request] --> R[/api/plan/]
+  R -->|fresh batch: first image + instruction| S[Muse Spark planning]
+  S --> P[Shared Plan]
+  R -->|retry: existingPlan| P
+  R -->|refinement: existingPlan + edited operations| P
+  P --> V[Per-view processing]
+  V --> L[Muse Spark object labels]
+  V --> SAM[SAM 3.1 boxes and masks]
+  SAM --> F[Per-view operation filtering]
+  L --> F
+  F --> MI[Muse Image edit]
+  MI --> O[Studio result]
 ```
 
-The planner is a separate reasoning and structured-output stage. It does
-not directly generate or edit pixels.
+## 3. Existing AI Components
 
-------------------------------------------------------------------------
+### Muse Spark
 
-## 3. Current system versus proposed system
+**EXISTING:** `muse-spark-1.3` is called from `src/lib/meta.ts` through the Meta API's OpenAI-compatible chat-completions interface.
 
-### Existing application
+- **Planning:** `callSpark` sends the user instruction and, when available, an image. It parses a JSON-like response into the current plan shape. In the batch route, a planning failure falls back to `MOCK_PLAN`; the legacy single-image flow retries the call and has a broader route-level fallback.
+- **Per-view object labeling:** `callSparkViewObjects` separately asks Spark to label objects visible in one image. `detectObjectsForImage` uses those labels as fallback object labels while issuing SAM requests. This functionality is distinct from plan generation and must remain in place when introducing a planner provider.
 
-The project is an existing NookShift application with a web interface
-and AI-assisted room visualization. Based on the project context
-available when this document was drafted, the application uses:
+The Spark plan parser verifies that an operations array exists, but it is not a complete deterministic schema, inventory, or feasibility validator. It also normalizes some output and repairs explicit wall-color requests.
 
--   Next.js and TypeScript.
--   An existing Muse-based planning or reasoning integration.
--   SAM for segmentation.
--   Muse Image for image generation or visualization.
+### SAM 3.1
 
-**Verification required:** Confirm the exact current routes, API
-handlers, model names, provider calls, data types, and SAM/Muse Image
-versions in the repository before implementation. Do not assume the list
-above fully describes the current code.
+**EXISTING:** `sam-3.1` is called with an image and a text target. The integration parses image-space boxes and masks, with structural parsing supported by `@meta-sam/parser`. Box coordinates are represented on a 0–1000 scale in the fallback parsing path; masks contain raster data and image-space bounds. These outputs ground requested labels in particular images. They do not provide physical room dimensions, stable object identities, or normalized furniture placement coordinates.
 
-### Proposed addition
+For batch requests, per-view processing gathers labels and SAM results, filters operations for the view, and reports applied and skipped operations. The single-image path uses a separate, simpler SAM call. Preserve current SAM behavior initially.
 
-Add a planner provider abstraction and a fine-tuned planner model:
+### Muse Image
 
--   Candidate base model: `Qwen3-4B-Instruct-2507`.
--   Fine-tuning approach: LoRA supervised fine-tuning (SFT).
--   Training and evaluation compute: Modal, subject to competition-track
-    eligibility and available GPU limits.
--   Serving: a Modal-hosted inference endpoint, if latency, cost, and
-    deployment tests support it.
--   Application selection: a server-side `PLANNER_PROVIDER`
-    configuration switch.
+**EXISTING:** `muse-image-1.0` is called through the image-editing endpoint with the original image, source dimensions when available, and a textual prompt generated from the plan. It produces an image proposal rather than applying typed geometric operations deterministically. In the batch path, image-edit errors are handled per view; proposals can be null. For all-recolor plans, the route may composite original pixels outside selected masks using `sharp`.
 
-The new planner should initially be optional and isolated behind the
-provider interface.
+Preserve current Muse Image prompts, endpoint behavior, masking/compositing, and error handling during the initial planner experiment.
 
-------------------------------------------------------------------------
+### Current data contract
 
-## 4. Planner contract
+**EXISTING:** `src/lib/meta.ts` defines the current `Plan` as `goal: string`, `constraints: string[]`, and `operations: Operation[]`. An `Operation` has an action of `keep`, `remove`, `recolor`, `reposition`, or `swap`, a free-text `target`, optional free-text `value`, and an optional `isRefine` flag used internally. No `add` operation is supported. `SamResults` contains labels, boxes, masks, and confidence values, not persistent room-object records.
 
-### Inputs
+The planner's initial output contract below intentionally excludes `isRefine`; that flag is request/UI metadata, not model output.
 
-The planner receives a normalized request containing:
+## 4. Proposed Post-Trained Planner
 
-1.  **Room context**
-    -   Room type and relevant dimensions, when known.
-    -   Existing furniture and objects.
-    -   Object identifiers and available attributes.
-    -   Spatial or functional constraints.
-2.  **User instruction**
-    -   The requested design change in natural language.
-3.  **Supported operations**
-    -   The finite set of edit actions the application can actually
-        execute.
-4.  **Output constraints**
-    -   The expected schema and any limits on the number or type of
-        actions.
+**PROPOSED:** Add Qwen3-4B-Instruct-2507 as an optional text planner, post-trained with LoRA supervised fine-tuning (SFT). It will translate the design instruction and validated textual context into the existing NookShift plan contract.
 
-The input should include only information needed for planning. Avoid
-sending secrets, unnecessary personal information, or raw image data
-unless the implementation has a clear requirement for it.
+The planner is a reasoning and structured-output stage only. It will not segment images, edit pixels, or replace Muse Spark's per-view object labeling. Its initial application integration replaces only the fresh `callSpark` planning call. Existing SAM and Muse Image workflows remain unchanged.
+
+No Qwen training, fine-tuning, Modal deployment, or planner provider integration is currently implemented in this repository.
+
+## 5. Planner Input and Output Contract
+
+### Input
+
+**PROPOSED:** The initial Qwen input should contain:
+
+- The user's room-design instruction.
+- Image-derived textual context, if available and generated reliably.
+- Relevant existing plan context when the calling workflow has one and the provider is deliberately used for a fresh plan based on that context.
+
+Qwen3-4B-Instruct-2507 is treated as a text model. Do not send it an image under the assumption it can interpret that image. The mechanism for producing reliable image-derived text context is an open design decision. Existing Muse Spark labels are per-view labels used to support SAM fallback behavior; they are not a persistent or comprehensive room inventory and do not establish identities across images.
+
+For multi-view requests, preserve current behavior initially: planning uses the first uploaded image as the context source and produces one shared plan for the batch. Whether to create a richer text representation from that image, use the existing labels, or add another image-to-text step requires validation before implementation.
+
+Retries and refinements should continue to reuse existing plans/edited operations and should not invoke fresh planning unless that existing behavior is intentionally revised in a separately reviewed change.
 
 ### Output
 
-The planner returns a structured edit-plan object. The exact schema must
-be finalized against the application's real editing capabilities before
-training data is generated.
+**PROPOSED initial compatibility contract:**
 
-Illustrative shape only:
-
-``` json
-{
-  "version": "1",
-  "summary": "Create a calmer reading corner.",
-  "actions": [
-    {
-      "action": "move",
-      "target_id": "chair-01",
-      "parameters": {
-        "position": {
-          "x": 0.65,
-          "y": 0.4
-        }
-      },
-      "reason": "Move the chair closer to the available light."
-    }
-  ]
-}
+```ts
+type EditPlan = {
+  goal: string;
+  constraints: string[];
+  operations: Array<{
+    action: "keep" | "remove" | "recolor" | "reposition" | "swap";
+    target: string;
+    value?: string;
+  }>;
+};
 ```
 
-This example is not a finalized API contract. Field names, coordinate
-systems, units, action names, and allowed parameter ranges must match
-the real NookShift implementation. Do not train against this
-illustrative schema until it has been reviewed and adopted.
+This is compatible with the existing `Plan` shape after excluding the internal `isRefine` flag from operation output. Targets and values remain text. This contract does not include stable object IDs, physical dimensions, x/y coordinates, room geometry, or an `add` action. It describes instructions for the existing downstream image-edit workflow, not guaranteed geometric execution.
 
-### Output principles
+## 6. Planner Provider Abstraction
 
--   Use stable object IDs rather than relying only on free-text object
-    names.
--   Define coordinate systems and units explicitly.
--   Restrict actions to operations supported by the application.
--   Represent uncertainty or missing information explicitly where
-    appropriate.
--   Do not invent unavailable furniture or room measurements.
--   Keep explanatory text separate from machine-readable action
-    parameters.
+**PROPOSED:** Keep provider-specific network requests behind a server-side abstraction near the existing model-client/planning code. The provider should return the compatibility contract, not SAM results or generated images.
 
-------------------------------------------------------------------------
-
-## 5. Validation layer
-
-Model output is untrusted input. The application must validate it before
-any downstream action.
-
-Validation should be deterministic wherever possible:
-
-1.  **Parsing:** The response is valid JSON and has the expected
-    top-level shape.
-2.  **Schema:** Required fields, types, enums, and version are correct.
-3.  **Inventory:** Every referenced object ID exists in the supplied
-    room inventory.
-4.  **Operation support:** Every action is supported by the application.
-5.  **Parameter bounds:** Coordinates, dimensions, and other values are
-    within documented limits.
-6.  **Feasibility:** Actions do not violate known room or object
-    constraints.
-7.  **Safety and integrity:** Reject malformed, contradictory, or
-    unsupported operations.
-8.  **Execution readiness:** Only validated plans are passed to
-    downstream application workflows.
-
-Validation failures should return a controlled error or trigger a
-bounded retry/fallback. Never silently execute a partially invalid plan.
-
-The validator is not a substitute for evaluating whether a plan is
-aesthetically useful. That requires separate evaluation.
-
-------------------------------------------------------------------------
-
-## 6. Planner provider abstraction
-
-Keep model-specific request code out of UI components and business
-logic.
-
-Proposed conceptual interface:
-
-``` ts
+```ts
 type PlannerInput = {
   instruction: string;
-  room: RoomContext;
+  imageContext?: string;
+  existingPlan?: EditPlan;
 };
 
 type PlannerResult = {
@@ -240,309 +146,132 @@ interface PlannerProvider {
 }
 ```
 
-These types are illustrative. Reuse and adapt existing project types
-rather than creating duplicate or conflicting contracts.
+The exact `PlannerInput` fields depend on the unresolved image-to-text context decision. `existingPlan` should only be included for a workflow that explicitly requests a fresh plan with prior plan context; current retry and refinement paths bypass fresh planning.
 
-### Provider selection
+Add a server-side `PLANNER_PROVIDER` environment setting to select the planner implementation. **This setting is proposed and is not currently implemented.** Provider configuration and any credentials must remain server-side. Do not route the per-view Spark object-labeling call through this abstraction.
 
-Use a server-side environment setting:
+The abstraction should preserve the current route contracts and support both batch and legacy single-image paths. It should not alter operation application, SAM behavior, Muse Image behavior, or retry/refinement semantics. Provider names, timeout values, fallback policy, and whether Spark remains an explicit selectable provider are implementation decisions to settle before integration.
 
-``` text
-PLANNER_PROVIDER=...
-```
+## 7. Validation and Error Handling
 
-Possible providers:
+**PROPOSED:** Treat model output as untrusted. Validate it before it reaches downstream code:
 
--   Existing provider: retained for compatibility and fallback.
--   Fine-tuned Qwen provider: calls the Modal-hosted inference service.
+1. Parse the response as JSON and require an object with `goal`, `constraints`, and `operations` of the expected types.
+2. Require each operation action to be one of the five supported actions; require a non-empty `target`; validate optional `value` type.
+3. Reject unsupported fields or define explicitly whether they are ignored. Do not silently convert unknown actions to `keep`.
+4. Apply documented size/count limits and reject empty or malformed plans. Limits are not defined yet.
+5. Do not claim inventory-reference or geometric feasibility checks until a corresponding data model exists.
+6. Pass only validated plans to the existing SAM and Muse Image workflow.
 
-Requirements:
+Define provider timeout, bounded retry, fallback, and error reporting behavior while preserving the existing batch and legacy behaviors. A fallback plan must be distinguishable from a successful model plan in logs/metrics. Avoid logging credentials or unnecessary full image/user content. Provider latency and outcome metadata may be recorded without exposing secrets.
 
--   Provider selection must happen on the server.
--   Modal credentials and API secrets must never be exposed to browser
-    code.
--   Validate the returned plan regardless of provider.
--   Log provider and latency metadata without logging secrets or
-    unnecessary user content.
--   Define timeout, error, and fallback behavior explicitly.
--   Keep fallback behavior out of benchmark measurements unless the
-    benchmark specifically measures the complete fallback system.
+Schema validity and plan usefulness are separate concerns; successful validation does not establish that a plan is aesthetically useful or faithfully follows the instruction.
 
-------------------------------------------------------------------------
+## 8. HALO Training Architecture
 
-## 7. Model training pipeline
+**PROPOSED:** Use HALO `ft-hf` as the main competition track for post-training, with Qwen3-4B-Instruct-2507 as the initial candidate and LoRA SFT as the initial method. The exact branch, recipe, model revision, tool versions, dataset format, GPU requirements, and competition rules must be verified against current official HALO/competition documentation before execution. These details are not established by this application repository.
 
-### Candidate model
+Training data should reflect the finalized planner input and output contracts: instruction plus approved text context as input, and a validated `EditPlan` as target. Do not create training examples that depend on room IDs, physical dimensions, coordinates, or unsupported operations unless those capabilities are separately designed and adopted in the application.
 
-`Qwen3-4B-Instruct-2507`
+Dataset and run requirements:
 
-### Fine-tuning method
+- Use documented, reproducible generation and record source/provenance, prompts, versions, and generation parameters.
+- Separate training, validation, and test data before prompt or model iteration.
+- Prevent near-duplicate/template leakage across splits and preserve a held-out test set.
+- Include underspecified, conflicting, infeasible, and supported-operation edge cases, with target behavior defined for each.
+- Use fresh evaluation examples where possible; do not tune against the held-out test set.
+- Record base model revision, dataset version, training configuration, random seeds, environment, adapter/checkpoint identifiers, and evaluation results.
+- Keep large datasets and checkpoints outside the application repository unless competition rules require otherwise.
+- Do not use private user room data in public datasets or artifacts without appropriate permission and review.
 
-LoRA supervised fine-tuning. Use a supported Halo recipe and pin the
-exact model revision, training configuration, dependencies, and
-container image used for each run.
+No training or fine-tuning has been performed as part of this proposal or this document revision.
 
-### Dataset design
+## 9. Evaluation Strategy
 
-Training examples should represent the real planner task:
+**PROPOSED:** Compare all systems on identical held-out examples and the same planner input contract:
 
--   Room inventory and relevant constraints.
--   A user design instruction.
--   A target edit plan conforming to the agreed schema.
+1. Base Qwen3-4B-Instruct-2507 with a fixed prompt.
+2. Base Qwen with the prompt and deterministic output validator.
+3. LoRA fine-tuned Qwen with the same validator.
+4. Existing Muse Spark planner as an application baseline where a comparable input can be supplied.
 
-Dataset requirements:
+Evaluate at least three seeds where required by competition rules or the chosen experimental design. Confirm whether the competition mandates three seeds before treating that count as a submission requirement.
 
--   Use deterministic, documented generation where synthetic data is
-    used.
--   Include realistic edge cases and infeasible or underspecified
-    requests.
--   Include examples that require preserving existing objects or
-    respecting constraints.
--   Keep training, validation, and test splits separate.
--   Prevent near-duplicate examples and generated templates from leaking
-    across splits.
--   Record dataset version, generation parameters, and provenance.
--   Review licensing and rights for all source material.
+Report metrics separately:
 
-Do not include private user room data in public training artifacts
-without appropriate permission and review.
+- JSON parse rate and schema validity.
+- Supported-operation compliance.
+- Instruction adherence and completeness of requested actions.
+- Constraint satisfaction and consistency with supplied textual context.
+- Unsupported claims or invented objects/context.
+- Human or rubric-based usefulness of the proposed plan.
+- Robustness to ambiguity, conflicts, and infeasible requests.
+- General-ability checks outside the narrow room-planning task.
+- Latency and cost when evaluating a deployed inference path.
 
-### Training artifacts
+Do not let schema-validity scores stand in for planning correctness. Keep prompts, decoding configuration, scoring rubrics, and evaluation examples fixed and documented for comparisons. Preserve failures and raw evaluation outputs according to the applicable privacy rules. Use fresh examples and contamination checks; do not publish private room data.
 
-Keep checkpoints, datasets, and other large artifacts out of the Git
-repository unless the competition explicitly requires otherwise. Publish
-only the permitted public artifacts to the designated model/dataset
-hosting service.
+## 10. Modal Deployment Architecture
 
-Record:
+**PROPOSED:** Use Modal as the compute environment for training and, if measurements justify it, for serving the resulting planner. Modal is the intended partner track, subject to confirming exact eligibility requirements, available resources, deadlines, and artifact rules from official competition materials.
 
--   Base model and revision.
--   Dataset version.
--   Training code/configuration.
--   Random seed(s).
--   GPU type and runtime environment.
--   Checkpoint identifier.
--   Evaluation results.
+Before a full training run, verify the HALO `ft-hf` setup and exact compatible environment on Modal. Run a small GPU smoke test, load the selected base model, complete a minimal LoRA step, save/reload an adapter, and run evaluation. Pin and record the code revision, image/environment, dependencies, and configuration. Do not assume a local HALO checkout and a Modal environment are identical.
 
-------------------------------------------------------------------------
+For serving, measure cold start, inference latency, throughput, reliability, and cost before selecting a deployment. The serving request/response transport, authentication, endpoint shape, scaling policy, and timeout values have not been selected. Do not add a URL or endpoint contract to the application design until it is verified and approved. Any Modal credentials must be stored server-side and must never be exposed to browser code.
 
-## 8. Evaluation strategy
+## 11. Integration with NookShift
 
-The objective is better room-edit planning, not merely better JSON
-formatting.
+**PROPOSED initial integration boundary:** Replace only the fresh plan-generation call currently made through `callSpark` in `src/app/api/plan/route.ts` with a server-selected planner provider. Validate the returned `EditPlan`, then adapt it to the existing `Plan` type if needed and continue through the existing route flow.
 
-Compare at least these systems on the same held-out examples:
+Preserve all of the following initially:
 
-1.  Base Qwen model with a fixed prompt.
-2.  Base Qwen model with prompt plus deterministic validator.
-3.  Fine-tuned Qwen model with the same validator.
+- Muse Spark per-view object labeling in `detectObjectsForImage`.
+- SAM requests, parsing, per-view filtering, and mask handling.
+- Muse Image prompt construction and image-edit requests.
+- Batch behavior: one plan from the first uploaded image, then processing against each view.
+- Retry behavior: reuse `existingPlan` without fresh planning.
+- Refinement behavior: use submitted/edited operations without fresh planning.
+- The legacy single-image workflow and its response shape/fallback behavior.
 
-Where relevant, compare the existing NookShift planner as an additional
-baseline.
+Provider selection must be server-side. End-to-end tests should exercise both route forms and confirm that the planner output remains compatible with current Studio state, operation editing, and saved plans.
 
-### Evaluation dimensions
-
--   JSON parse and schema validity.
--   Inventory reference correctness.
--   Supported-operation compliance.
--   Constraint satisfaction and feasibility.
--   Instruction adherence.
--   Completeness and usefulness of the proposed edits.
--   Robustness to ambiguous, conflicting, or impossible instructions.
--   General instruction-following ability outside the narrow training
-    task.
-
-Report each metric separately. A high schema-validity score must not
-hide poor planning quality.
-
-### Evaluation hygiene
-
--   Keep the test set out of training and prompt iteration.
--   Use a hard holdout set and fresh examples where possible.
--   Fix prompts and decoding settings for comparisons.
--   Use multiple seeds for training/evaluation where required by the
-    competition.
--   Preserve raw evaluation outputs and scoring scripts.
--   Document failures, not only aggregate scores.
-
-A high base-model score is a reason to inspect task difficulty and
-baseline strength. Any numerical go/no-go threshold is an internal
-project decision, not a competition rule unless the official rules
-explicitly say so.
-
-------------------------------------------------------------------------
-
-## 9. Modal and deployment
-
-Modal is the planned cloud compute and, subject to validation,
-model-serving platform.
-
-Before a full training run:
-
-1.  Complete the competition setup and verify the correct branch and
-    base commit.
-2.  Confirm account credits, GPU availability, limits, and the exact
-    Modal partner-track eligibility requirements.
-3.  Pin a supported Halo image and version.
-4.  Run a small GPU smoke test.
-5.  Load the selected Qwen model.
-6.  Run a minimal LoRA training step.
-7.  Save and reload a checkpoint.
-8.  Run the evaluation script against the checkpoint.
-
-Do not assume that a local Halo checkout and a pinned Modal image
-contain identical code. Verify the exact image, version, and
-configuration used by each run.
-
-For serving, measure cold-start time, inference latency, throughput, and
-cost before choosing the production configuration.
-
-------------------------------------------------------------------------
-
-## 10. Integration sequence
-
-Integrate only after the model has demonstrated a measurable improvement
-on the held-out evaluation.
-
-Suggested order:
-
-1.  Finalize the edit-plan schema using actual NookShift capabilities.
-2.  Implement and test the deterministic validator.
-3.  Establish base and prompt-only baselines.
-4.  Build the dataset and evaluation harness.
-5.  Train and evaluate the LoRA adapter.
-6.  Package and test inference behind the provider interface.
-7.  Add the server-side `PLANNER_PROVIDER` switch.
-8.  Test end-to-end behavior with the existing SAM and Muse Image
-    workflow.
-9.  Keep the existing provider available as a controlled fallback.
-10. Deploy only after correctness, latency, cost, and failure behavior
-    are acceptable.
-
-SAM and Muse Image should remain unchanged during the planner experiment
-unless a separate, explicitly approved change is needed.
-
-------------------------------------------------------------------------
-
-## 11. Security, privacy, and reliability
-
--   Keep API keys and Modal credentials in server-side secret storage.
--   Never commit secrets, tokens, private keys, or local environment
-    files.
--   Scan Git history before public submission.
--   Validate all model output before use.
--   Apply request timeouts and bounded retries.
--   Handle provider unavailability gracefully.
--   Avoid logging full prompts or room data unless necessary and
-    appropriately protected.
--   Do not publish private user inputs in datasets, logs, model cards,
-    or competition artifacts.
--   Pin dependencies, model revisions, container images, and evaluation
-    configurations.
-
-------------------------------------------------------------------------
-
-## 12. Repository organization (proposed)
-
-The final layout must follow the existing repository conventions. Do not
-create duplicate app, API, or shared packages just to match this
-example.
-
-A possible organization is:
-
-``` text
-nookshift/
-├── ARCHITECTURE.md
-├── app/                       # Existing Next.js routes and UI
-├── components/                # Existing UI components
-├── lib/
-│   └── planner/               # Provider interface, schemas, validation
-├── scripts/
-│   └── evaluation/            # Reproducible evaluation entry points
-├── training/                  # Training configs and data-generation code
-└── ...
-```
-
-Keep training code modular and separate from the web application's
-runtime. Large datasets and checkpoints should be stored outside Git.
-
-------------------------------------------------------------------------
-
-## 13. Milestones and decision gates
-
-  -----------------------------------------------------------------------
-  Phase                   Deliverable             Gate
-  ----------------------- ----------------------- -----------------------
-  1\. Repository review   Verified current        Existing routes, types,
-                          architecture and        and provider calls are
-                          finalized plan schema   understood
-
-  2\. Baselines           Dataset split,          Base and prompt-only
-                          validator, reproducible scores are recorded
-                          evaluation              
-
-  3\. Compute smoke test  Modal GPU job, model    End-to-end training
-                          load, minimal LoRA run, path works
-                          checkpoint reload       
-
-  4\. Fine-tuning         Versioned LoRA adapter  Tuned model improves
-                          and training record     meaningful task metrics
-
-  5\. Integration         Provider switch and     Existing workflow
-                          validated inference     remains functional
-                          path                    
-
-  6\. Release/submission  Reproducible artifacts, Competition
-                          documentation, security requirements and
-                          review                  deadlines are verified
-  -----------------------------------------------------------------------
-
-If the task is already solved well by the base model and validator,
-first improve the task definition and hard evaluation set. Do not
-fine-tune merely to produce a checkpoint.
-
-------------------------------------------------------------------------
-
-## 14. Open questions to resolve before implementation
-
--   What are the exact current planner routes, API handlers, and
-    provider contracts?
--   Does the current `muse-spark-1.3` integration produce a plan, call
-    tools, or perform another role?
--   What exact operations can the existing room-editing workflow
-    execute?
--   What coordinate system and units do room objects use?
--   Which fields are required in the final `EditPlan` schema?
--   What are the exact Modal partner-track GPU and execution
-    requirements?
--   Which Halo competition branch, image tag, and training recipe are
-    required for the selected track?
--   What are the authoritative submission deadline and artifact
-    requirements?
--   What are the expected inference latency and cost budgets?
-
-Resolve these questions by inspecting the repository and the current
-official competition documentation. Do not treat assumptions in this
-document as confirmed facts.
-
-------------------------------------------------------------------------
-
-## 15. Decision summary
-
-The proposed direction is to add a narrowly scoped, post-trained Qwen
-planner that produces validated edit-plan JSON. The planner is an
-additional provider in NookShift, not a replacement for SAM or Muse
-Image.
-
-The project should prioritize:
-
-1.  A precise schema grounded in real application capabilities.
-2.  A deterministic validator.
-3.  A strong, contamination-resistant evaluation harness.
-4.  A reproducible Modal training pipeline.
-5.  Evidence that fine-tuning improves meaningful planning quality.
-6.  A small, reversible integration behind `PLANNER_PROVIDER`.
-
-**Implementation status:** Not specified by this architecture document.
-Repository inspection and explicit implementation approval are required
-before making code changes.
+## 12. Risks and Open Design Decisions
+
+1. **Image-to-text context:** Qwen is treated as a text model. Decide whether and how to produce reliable textual context from the first image. Existing Spark labels are per-view fallback labels, not a persistent room inventory; their suitability and reliability for planner input require validation.
+2. **Planner context contract:** Decide which fields, if any, besides instruction and image-derived text are needed. Do not imply physical dimensions, stable IDs, or room geometry exist.
+3. **Multi-view semantics:** The current batch plan comes from the first image and is reused. Preserve this initially; any merged or per-view planning behavior is a separate design change.
+4. **Provider failure policy:** Specify timeouts, retry limits, fallback behavior, and metrics without unintentionally changing batch and legacy behavior.
+5. **Compatibility and saved data:** Existing plans are persisted in local storage. If the schema changes later, define migration or backward-compatibility behavior before rollout.
+6. **Action semantics:** `reposition` and `swap` are text instructions to Muse Image, not deterministic scene transforms. Set evaluation expectations accordingly.
+7. **HALO and competition requirements:** Verify the required `ft-hf` branch/recipe, model support, Modal partner-track eligibility, GPU limits, deadlines, and artifact rules using official current documentation.
+8. **Operational targets:** Set acceptable latency, cost, availability, and privacy requirements before production serving.
+9. **Environment configuration:** `PLANNER_PROVIDER` is proposed only. Existing `.env.example` lists some model IDs, but Spark and Image model constants are hard-coded in `src/lib/meta.ts`; configuration behavior should be checked when integration is implemented.
+
+## 13. Implementation Roadmap
+
+**PROPOSED phases:**
+
+1. **Architecture and contract finalization.** Confirm the compatible `EditPlan`, route boundaries, fallback behavior, and official competition requirements.
+2. **HALO environment and Modal GPU smoke test.** Verify the `ft-hf` setup and Modal eligibility, then test model loading, a minimal LoRA step, and checkpoint reload.
+3. **Planner input/context design.** Determine and validate how textual image context is produced for a text-only Qwen planner. Preserve first-image planning for batches.
+4. **Dataset generation and baseline evaluation.** Build leakage-resistant splits and deterministic evaluation; establish base/prompted and existing Spark baselines.
+5. **Qwen LoRA fine-tuning.** Begin only after planner input/output contracts and the evaluation pipeline are established and tested.
+6. **Model evaluation and iteration.** Compare against baselines on held-out and fresh examples; inspect planning quality separately from schema validity.
+7. **Server-side provider integration.** Add provider selection and output validation at the fresh planning call only; preserve existing route behavior.
+8. **NookShift end-to-end testing.** Verify batch, legacy single-image, retries, refinements, manual edits, failures, and existing SAM/Muse Image behavior.
+9. **Deployment, documentation and competition submission.** Deploy only after correctness, latency, cost, privacy, and competition requirements are satisfied; document reproducibility and artifacts.
+
+Do not start full training until the planner input/output contract and evaluation pipeline are established. A GPU smoke test is an environment check, not a full training run.
+
+## 14. Future Enhancements
+
+**FUTURE, out of scope for initial integration:**
+
+- A structured room inventory with explicit provenance and confidence.
+- Persistent object identity across views.
+- Physical room measurements or geometric placement coordinates.
+- Deterministic scene editing or mask-conditioned placement beyond current Muse Image prompting.
+- New operation types such as adding furniture.
+- Multi-view context fusion or independent plans per view.
+
+Each future capability requires its own data contract, supported application behavior, validation, and evaluation. Do not train the initial planner against these capabilities before they exist and are explicitly adopted.
