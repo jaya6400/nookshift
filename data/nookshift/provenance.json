@@ -1,0 +1,30 @@
+{
+  "dataset": "NookShift room redesign planning",
+  "format": "chat messages with JSON Plan assistant targets",
+  "seed": 42,
+  "created_at": "2026-12-07T14:25:37.015669+00:00",
+  "scenario_count": 30,
+  "scenario_families_held_out_for_test": [
+    "kitchen"
+  ],
+  "held_out_template_ids": [
+    6,
+    7
+  ],
+  "handwritten_hard_cases": [
+    "hard_separate_wall_recolors",
+    "hard_renter_preservation",
+    "hard_multiple_action_types",
+    "hard_swap_two_furniture_items",
+    "hard_recolor_and_keep"
+  ],
+  "train_rows": 150,
+  "test_rows": 95,
+  "review_sample_rows": 100,
+  "paraphrasing_enabled": false,
+  "paraphrase_model": null,
+  "paraphrase_cache": "scripts/dataset/cache/training_paraphrases.jsonl",
+  "paraphrase_prompt_version": null,
+  "gold_plan_source": "programmatic scenario definitions and handwritten hard cases",
+  "image_input": "none; Qwen receives text room context and request only"
+}
