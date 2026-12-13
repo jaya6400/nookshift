@@ -40,18 +40,29 @@ The repository does not contain a structured room inventory, persistent room-obj
 
 ```mermaid
 flowchart TD
-  U[Studio request] --> R[/api/plan/]
-  R -->|fresh batch: first image + instruction| S[Muse Spark planning]
-  S --> P[Shared Plan]
-  R -->|retry: existingPlan| P
-  R -->|refinement: existingPlan + edited operations| P
-  P --> V[Per-view processing]
-  V --> L[Muse Spark object labels]
-  V --> SAM[SAM 3.1 boxes and masks]
-  SAM --> F[Per-view operation filtering]
-  L --> F
-  F --> MI[Muse Image edit]
-  MI --> O[Studio result]
+    A["User uploads room image and describes changes"]
+    B["NookShift Studio"]
+    C["Next.js API: /api/plan"]
+    D["Muse Spark: plan generation"]
+    E["Shared structured Plan"]
+    F["Per-view processing"]
+    G["Muse Spark: object labels"]
+    H["SAM 3.1: bounding boxes and masks"]
+    I["Per-view operation filtering"]
+    J["Muse Image: image-editing proposal"]
+    K["NookShift Studio results"]
+
+    A --> B
+    B --> C
+    C --> D
+    D --> E
+    E --> F
+    F --> G
+    F --> H
+    G --> I
+    H --> I
+    I --> J
+    J --> K
 ```
 
 ## 3. Existing AI Components
