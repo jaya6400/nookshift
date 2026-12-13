@@ -1,0 +1,15 @@
+Rewrite the following room context and interior-design request in natural,
+clear language.
+
+Rules:
+- Preserve every factual detail in the room description.
+- Preserve every requested action and its target.
+- Preserve colors, directions, quantities, furniture types, and constraints.
+- Do not add objects, actions, preferences, or assumptions.
+- Do not remove any part of the request.
+- Do not produce a plan or JSON.
+- Return only the rewritten user message, using the same Room context and
+  Request structure.
+
+Original user message:
+{user_content}

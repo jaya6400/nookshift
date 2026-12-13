@@ -92,6 +92,24 @@ vercel --prod
 
 See [NookShift Architecture](docs/NookShift-Architecture.md) for the detailed feature-by-feature status.
 
+## Post-training: Qwen3 Structured Planning
+
+NookShift also explores fine-tuning an open-weight language model for structured room-edit planning. This experiment extends the original planning architecture with a Qwen3-based planner trained using the HALO framework.
+
+- **Dataset generation:** Added an offline dataset-generation pipeline covering 30 room-edit scenarios across five room categories, with structured JSON Plan targets and provenance metadata.
+- **Training and evaluation data:** Generated 150 training examples and 95 held-out test examples, alongside a review sample. The evaluation split includes held-out room types, template variants, and handwritten hard cases.
+- **Fine-tuning:** Fine-tuned `Qwen/Qwen3-4B-Instruct-2507` using HALO supervised fine-tuning with LoRA for three epochs on a Modal H100.
+- **Structured planning:** The model generates JSON plans using five operations: `keep`, `remove`, `recolor`, `reposition`, and `swap`.
+- **Evaluation:** Achieved 100% JSON/schema-valid outputs (95/95 per seed) across three evaluation seeds, with mean operation F1 of 0.8244 and mean exact-plan match of 0.3825.
+
+The fine-tuned planner is currently an experimental post-training result and has not yet been integrated into the NookShift application's live Studio workflow. The existing visual-editing pipeline remains separate.
+
+**Further reading:** [Post-training architecture, dataset design, training methodology, evaluation, and integration status](docs/post-training/ARCHITECTURE.md).
+
+**Model:** [NookShift Qwen3-4B LoRA](https://huggingface.co/jaya6400/nookshift-qwen3-4b-lora)  
+**Dataset:** [NookShift Dataset](https://huggingface.co/datasets/jaya6400/nookshift-dataset)  
+**HALO implementation:** [NookShift HALO repository](https://github.com/jaya6400/halo-nookshift)
+
 ## Tools Used
 
 - Next.js 14 App Router, TypeScript, Tailwind CSS, and Framer Motion
