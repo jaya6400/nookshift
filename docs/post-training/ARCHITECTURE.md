@@ -1,12 +1,48 @@
 # NookShift Architecture
 
-**Document status:** Current architecture verified from repository source; planner, training, and deployment additions are proposed unless explicitly marked otherwise.
+## Post-training status update — December 13, 2026
 
-Labels used throughout:
+Since this architecture document was first written, the proposed Qwen3 planner has been fine-tuned and evaluated in a separate
+HALO competition repository.
 
-- **EXISTING** means implemented in the repository at the time of this review.
-- **PROPOSED** means a design direction that has not been implemented or verified in production.
-- **FUTURE** means a possible capability outside the initial planner integration.
+### Completed in the HALO experiment
+
+- Fine-tuned Qwen3-4B-Instruct-2507 using HALO supervised
+  fine-tuning (SFT) with LoRA.
+- Performed training on a Modal H100 for 3 epochs.
+- Published the LoRA adapter and NookShift dataset on Hugging Face.
+- Smoke-tested inference using vLLM with the published adapter.
+- Evaluated 95 held-out examples across seeds 13, 29, and 47.
+
+### Evaluation results
+
+- Base model: 0/95 JSON- and schema-valid outputs.
+- Fine-tuned model: 95/95 valid outputs per seed.
+- Mean operation F1: 0.8244.
+- Mean exact-plan match: 0.3825.
+
+### Application integration status
+
+The fine-tuned Qwen planner has not yet been integrated into the NookShift application backend or Studio workflow.
+
+The existing application continues to use Muse Spark for planning and object labeling, SAM 3.1 for visual grounding, and Muse Image
+for image-editing proposals.
+
+The HALO experiment demonstrates the fine-tuned planner separately. It does not establish completed end-to-end visual editing using
+the Qwen adapter.
+
+### Related repositories
+
+- Original NookShift application:
+  https://github.com/jaya6400/nookshift/tree/post-train-ai-feature
+- HALO fine-tuning implementation:
+  https://github.com/jaya6400/halo-nookshift/tree/work
+- Fine-tuned adapter:
+  https://huggingface.co/jaya6400/nookshift-qwen3-4b-lora
+- Dataset:
+  https://huggingface.co/datasets/jaya6400/nookshift-dataset
+
+The sections below describe the original application architecture and the proposed integration design. PROPOSED items remain future application work unless explicitly marked as completed above.
 
 ## 1. Project Overview
 
