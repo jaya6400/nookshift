@@ -104,7 +104,7 @@ NookShift also explores fine-tuning an open-weight language model for structured
 
 The fine-tuned planner is currently an experimental post-training result and has not yet been integrated into the NookShift application's live Studio workflow. The existing visual-editing pipeline remains separate.
 
-**Further reading:** [Post-training architecture, dataset design, training methodology, evaluation, and integration status](docs/post-training/Architecture.md).
+**Further reading:** [Post-training architecture, dataset design, training methodology, evaluation, and integration status](docs/post-training/ARCHITECTURE.md).
 
 **Model:** [NookShift Qwen3-4B LoRA](https://huggingface.co/jaya6400/nookshift-qwen3-4b-lora)  
 **Dataset:** [NookShift Dataset](https://huggingface.co/datasets/jaya6400/nookshift-dataset)  
