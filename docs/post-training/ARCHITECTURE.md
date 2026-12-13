@@ -42,6 +42,9 @@ the Qwen adapter.
 - Dataset:
   https://huggingface.co/datasets/jaya6400/nookshift-dataset
 
+### Full Hugging Space Writeup
+- https://huggingface.co/spaces/jaya6400/nookshift-halo-2026
+
 The sections below describe the original application architecture and the proposed integration design. PROPOSED items remain future application work unless explicitly marked as completed above.
 
 ## 1. Project Overview
